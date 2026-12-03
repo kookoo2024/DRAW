@@ -82,7 +82,10 @@ let saveChain: Promise<void> = Promise.resolve();
  */
 const failedLibraryIds = new Set<string>();
 
-/** 服务器上已知存在的库 id；防止把新素材写进一个并不存在的库 */
+/**
+ * 本次成功加载过的库 id。为空表示库清单根本没加载成功，
+ * 此时内存里的数据不可信，禁止写回服务器。
+ */
 let knownLibraryIds = new Set<string>();
 
 /** 列出服务器上所有库文件（按 index.json 的顺序，无则按拼音）*/
@@ -317,10 +320,8 @@ const saveAllLibraries = async (libraryItems: LibraryItems): Promise<void> => {
         `素材库「${libId}」未能加载，已取消保存以避免覆盖服务器数据，请刷新后重试`,
       );
     }
-    if (!knownLibraryIds.has(libId)) {
-      throw new Error(`素材库「${libId}」在服务器上不存在，已取消保存`);
-    }
     await uploadLibraryFile(libId, items);
+    knownLibraryIds.add(libId);
   }
 };
 
@@ -444,9 +445,6 @@ export const fetchSharedLibraryItems =
     const items = await loadAllLibraries();
     return items.length ? items : null;
   };
-
-/** 本次加载失败的库 id（供 UI 提示"部分素材未能加载"）。 */
-export const getFailedLibraryIds = (): string[] => Array.from(failedLibraryIds);
 
 /**
  * 查询某个素材属于哪个库（供 UI 按库过滤显示用）。
