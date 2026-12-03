@@ -1,4 +1,5 @@
 import { loadLibraryFromBlob } from "@excalidraw/excalidraw/data/blob";
+
 import type {
   LibraryPersistenceAdapter,
   LibraryPersistedData,
@@ -74,64 +75,80 @@ const itemLibraryMap = new Map<LibraryItem["id"], string>();
 /** 防止并发写：串行化保存请求 */
 let saveChain: Promise<void> = Promise.resolve();
 
+/**
+ * 本次加载失败的库（文件不存在 / 解析失败 / 网络错误）。
+ * 在重新加载成功之前，禁止把这些库写回服务器：
+ * 否则内存里的残缺数据（甚至只有一条新素材）会覆盖服务器上的完整库。
+ */
+const failedLibraryIds = new Set<string>();
+
+/** 服务器上已知存在的库 id；防止把新素材写进一个并不存在的库 */
+let knownLibraryIds = new Set<string>();
+
 /** 列出服务器上所有库文件（按 index.json 的顺序，无则按拼音）*/
-export const listLibraries = async (): Promise<LibraryMeta[]> => {
+const listLibrariesStrict = async (): Promise<LibraryMeta[]> => {
+  const res = await fetch(`/api/list?path=${LIBRARIES_DIR}`, {
+    cache: "no-cache",
+  });
+  if (!res.ok) {
+    throw new Error(`list libraries returned ${res.status}`);
+  }
+  const data = await res.json();
+  const files: Array<{ name: string; isDir: boolean }> = data.files || [];
+  // 只取 .excalidrawlib 文件
+  const libs = files
+    .filter((f) => !f.isDir && f.name.endsWith(".excalidrawlib"))
+    .map((f) => {
+      const name = f.name.replace(/\.excalidrawlib$/i, "");
+      return { id: name, name };
+    });
+
+  // 读 index.json 获取自定义顺序（服务器可能没有，catch 掉即可）
+  let order: string[] | null = null;
   try {
-    const res = await fetch(`/api/list?path=${LIBRARIES_DIR}`, {
+    const orderRes = await fetch(`/${LIBRARIES_DIR}/index.json`, {
       cache: "no-cache",
     });
-    if (!res.ok) {
-      return [];
-    }
-    const data = await res.json();
-    const files: Array<{ name: string; isDir: boolean }> = data.files || [];
-    // 只取 .excalidrawlib 文件
-    const libs = files
-      .filter((f) => !f.isDir && f.name.endsWith(".excalidrawlib"))
-      .map((f) => {
-        const name = f.name.replace(/\.excalidrawlib$/i, "");
-        return { id: name, name };
-      });
-
-    // 读 index.json 获取自定义顺序（服务器可能没有，catch 掉即可）
-    let order: string[] | null = null;
-    try {
-      const orderRes = await fetch(`/${LIBRARIES_DIR}/index.json`, {
-        cache: "no-cache",
-      });
-      if (orderRes.ok) {
-        const orderData = await orderRes.json();
-        if (Array.isArray(orderData.order)) {
-          order = orderData.order as string[];
-        }
+    if (orderRes.ok) {
+      const orderData = await orderRes.json();
+      if (Array.isArray(orderData.order)) {
+        order = orderData.order as string[];
       }
-    } catch {
-      // index.json 不存在或解析失败，用默认顺序
     }
+  } catch {
+    // index.json 不存在或解析失败，用默认顺序
+  }
 
-    if (order) {
-      // 按 index.json 排序：order 里的按顺序，不在 order 里的追加到末尾（按拼音）
-      const inOrder: LibraryMeta[] = [];
-      const rest: LibraryMeta[] = [];
-      for (const id of order) {
-        const found = libs.find((l) => l.id === id);
-        if (found) {
-          inOrder.push(found);
-        }
+  if (order) {
+    // 按 index.json 排序：order 里的按顺序，不在 order 里的追加到末尾（按拼音）
+    const inOrder: LibraryMeta[] = [];
+    const rest: LibraryMeta[] = [];
+    for (const id of order) {
+      const found = libs.find((l) => l.id === id);
+      if (found) {
+        inOrder.push(found);
       }
-      for (const lib of libs) {
-        if (!order.includes(lib.id)) {
-          rest.push(lib);
-        }
-      }
-      rest.sort((a, b) => a.name.localeCompare(b.name, "zh"));
-      return [...inOrder, ...rest];
     }
+    for (const lib of libs) {
+      if (!order.includes(lib.id)) {
+        rest.push(lib);
+      }
+    }
+    rest.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+    return [...inOrder, ...rest];
+  }
 
-    // 无 index.json，按拼音排序
-    return libs.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  // 无 index.json，按拼音排序
+  return libs.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+};
+
+export const listLibraries = async (): Promise<LibraryMeta[]> => {
+  try {
+    return await listLibrariesStrict();
   } catch (error: any) {
-    console.error(`[SharedLibraryAdapter] listLibraries failed: ${error?.message}`);
+    console.error(
+      `[SharedLibraryAdapter] listLibraries failed: ${error?.message}`,
+    );
     return [];
   }
 };
@@ -149,7 +166,9 @@ export const saveLibraryOrder = async (
     });
     return res.ok;
   } catch (error: any) {
-    console.error(`[SharedLibraryAdapter] saveLibraryOrder failed: ${error?.message}`);
+    console.error(
+      `[SharedLibraryAdapter] saveLibraryOrder failed: ${error?.message}`,
+    );
     return false;
   }
 };
@@ -160,18 +179,12 @@ const fetchLibraryFile = async (
 ): Promise<LibraryItems_anyVersion | null> => {
   const fileName = encodeURIComponent(`${libraryId}.excalidrawlib`);
   const url = `/${LIBRARIES_DIR}/${fileName}`;
-  try {
-    const response = await fetch(url, { cache: "no-cache" });
-    if (!response.ok) {
-      console.warn(`[SharedLibraryAdapter] ${url} returned ${response.status}`);
-      return null;
-    }
-    const blob = await response.blob();
-    return await loadLibraryFromBlob(blob, "published");
-  } catch (error: any) {
-    console.error(`[SharedLibraryAdapter] load ${url} failed: ${error?.message}`);
-    return null;
+  const response = await fetch(url, { cache: "no-cache" });
+  if (!response.ok) {
+    throw new Error(`${url} returned ${response.status}`);
   }
+  const blob = await response.blob();
+  return await loadLibraryFromBlob(blob, "published");
 };
 
 /** 写入单个库文件到服务器 */
@@ -185,7 +198,9 @@ const uploadLibraryFile = async (
     source: window.location.origin,
     libraryItems: items,
   });
-  const path = encodeURIComponent(`${LIBRARIES_DIR}/${libraryId}.excalidrawlib`);
+  const path = encodeURIComponent(
+    `${LIBRARIES_DIR}/${libraryId}.excalidrawlib`,
+  );
   const res = await fetch(`/api/upload?path=${path}`, {
     method: "POST",
     body: payload,
@@ -197,7 +212,9 @@ const uploadLibraryFile = async (
 
 /** 删除服务器上的某个库文件 */
 const deleteLibraryFile = async (libraryId: string): Promise<void> => {
-  const path = encodeURIComponent(`${LIBRARIES_DIR}/${libraryId}.excalidrawlib`);
+  const path = encodeURIComponent(
+    `${LIBRARIES_DIR}/${libraryId}.excalidrawlib`,
+  );
   const res = await fetch(`/api/delete?path=${path}`, { method: "POST" });
   if (!res.ok) {
     throw new Error(`delete ${libraryId} returned ${res.status}`);
@@ -210,21 +227,34 @@ const deleteLibraryFile = async (libraryId: string): Promise<void> => {
  * 返回给 Excalidraw 作为统一的库数据。
  */
 const loadAllLibraries = async (): Promise<LibraryItems> => {
-  const libs = await listLibraries();
+  // 清单拉取失败必须抛出：否则会把"服务器不可达"当成"没有素材库"，
+  // 之后任何一次保存都会把服务器数据覆盖掉。
+  const libs = await listLibrariesStrict();
+  failedLibraryIds.clear();
+  knownLibraryIds = new Set(libs.map((lib) => lib.id));
   if (libs.length === 0) {
     return [];
   }
 
   const results = await Promise.all(
     libs.map(async (lib) => {
-      const items = await fetchLibraryFile(lib.id);
-      return { lib, items };
+      try {
+        const items = await fetchLibraryFile(lib.id);
+        return { lib, items, failed: false };
+      } catch (error: any) {
+        // 记录失败，稍后禁止把该库写回服务器。
+        failedLibraryIds.add(lib.id);
+        console.error(
+          `[SharedLibraryAdapter] load ${lib.id} failed: ${error?.message}`,
+        );
+        return { lib, items: null, failed: true };
+      }
     }),
   );
 
   const merged: LibraryItem[] = [];
-  for (const { lib, items } of results) {
-    if (!items) {
+  for (const { lib, items, failed } of results) {
+    if (failed || !items) {
       continue;
     }
     for (const item of items as LibraryItems) {
@@ -249,6 +279,11 @@ const loadAllLibraries = async (): Promise<LibraryItems> => {
  * Excalidraw 每次增删素材都会调用 save() 传入完整数组。
  */
 const saveAllLibraries = async (libraryItems: LibraryItems): Promise<void> => {
+  // 安全检查：没有成功加载过库清单时，内存数据不可信，禁止写回。
+  if (knownLibraryIds.size === 0) {
+    throw new Error("素材库清单尚未成功加载，已取消保存以避免覆盖服务器数据");
+  }
+
   // 先根据 itemLibraryMap 把 items 分组
   const grouped = new Map<string, LibraryItem[]>();
   for (const item of libraryItems) {
@@ -274,12 +309,19 @@ const saveAllLibraries = async (libraryItems: LibraryItems): Promise<void> => {
     }
   }
 
-  // 逐个库文件上传（串行，避免并发冲突）
-  const uploadTasks: Promise<void>[] = [];
+  // 逐个库文件上传（严格串行：任何失败都立即抛出，不能把失败当成功）
   for (const [libId, items] of grouped) {
-    uploadTasks.push(uploadLibraryFile(libId, items));
+    // 该库本次加载失败：内存里缺少它的原有素材，写回会把整库清空。
+    if (failedLibraryIds.has(libId)) {
+      throw new Error(
+        `素材库「${libId}」未能加载，已取消保存以避免覆盖服务器数据，请刷新后重试`,
+      );
+    }
+    if (!knownLibraryIds.has(libId)) {
+      throw new Error(`素材库「${libId}」在服务器上不存在，已取消保存`);
+    }
+    await uploadLibraryFile(libId, items);
   }
-  await Promise.all(uploadTasks);
 };
 
 export const SharedLibraryAdapter: LibraryPersistenceAdapter = {
@@ -288,13 +330,16 @@ export const SharedLibraryAdapter: LibraryPersistenceAdapter = {
     return libraryItems.length ? { libraryItems } : null;
   },
   async save(data: LibraryPersistedData) {
-    // 串行化，避免快速连续保存时请求乱序
-    saveChain = saveChain
-      .then(() => saveAllLibraries(data.libraryItems as LibraryItems))
-      .catch((error: any) => {
-        console.error(`[SharedLibraryAdapter] save failed: ${error?.message}`);
-      });
-    await saveChain;
+    // 串行化，避免快速连续保存时请求乱序。
+    // 注意：这里不能吞掉错误。吞掉后 Excalidraw 会以为已经保存成功，
+    // 服务器断网/磁盘写失败时用户看不到任何提示，素材实际没有落盘。
+    const next = saveChain.then(() =>
+      saveAllLibraries(data.libraryItems as LibraryItems),
+    );
+    saveChain = next.catch(() => {
+      // 让后续保存仍能继续排队，但当前调用方必须拿到真实错误。
+    });
+    await next;
   },
 };
 
@@ -320,9 +365,13 @@ export const createLibrary = async (name: string): Promise<boolean> => {
   }
   try {
     await uploadLibraryFile(trimmed, []);
+    knownLibraryIds.add(trimmed);
+    failedLibraryIds.delete(trimmed);
     return true;
   } catch (error: any) {
-    console.error(`[SharedLibraryAdapter] createLibrary failed: ${error?.message}`);
+    console.error(
+      `[SharedLibraryAdapter] createLibrary failed: ${error?.message}`,
+    );
     return false;
   }
 };
@@ -331,9 +380,7 @@ export const createLibrary = async (name: string): Promise<boolean> => {
  * 删除一个库（分类）。先从服务器删文件，再清理内存映射。
  * 返回剩余库的清单，供 UI 刷新。
  */
-export const deleteLibrary = async (
-  libraryId: string,
-): Promise<boolean> => {
+export const deleteLibrary = async (libraryId: string): Promise<boolean> => {
   try {
     await deleteLibraryFile(libraryId);
     // 清理该库的 item 映射
@@ -342,9 +389,13 @@ export const deleteLibrary = async (
         itemLibraryMap.delete(itemId);
       }
     }
+    knownLibraryIds.delete(libraryId);
+    failedLibraryIds.delete(libraryId);
     return true;
   } catch (error: any) {
-    console.error(`[SharedLibraryAdapter] deleteLibrary failed: ${error?.message}`);
+    console.error(
+      `[SharedLibraryAdapter] deleteLibrary failed: ${error?.message}`,
+    );
     return false;
   }
 };
@@ -371,9 +422,15 @@ export const renameLibrary = async (
         itemLibraryMap.set(itemId, trimmed);
       }
     }
+    knownLibraryIds.delete(oldId);
+    knownLibraryIds.add(trimmed);
+    failedLibraryIds.delete(oldId);
+    failedLibraryIds.delete(trimmed);
     return true;
   } catch (error: any) {
-    console.error(`[SharedLibraryAdapter] renameLibrary failed: ${error?.message}`);
+    console.error(
+      `[SharedLibraryAdapter] renameLibrary failed: ${error?.message}`,
+    );
     return false;
   }
 };
@@ -382,10 +439,14 @@ export const renameLibrary = async (
  * 重载所有库的素材（用于"重新加载"按钮）。
  * 重新拉取所有库文件并更新映射。
  */
-export const fetchSharedLibraryItems = async (): Promise<LibraryItems_anyVersion | null> => {
-  const items = await loadAllLibraries();
-  return items.length ? items : null;
-};
+export const fetchSharedLibraryItems =
+  async (): Promise<LibraryItems_anyVersion | null> => {
+    const items = await loadAllLibraries();
+    return items.length ? items : null;
+  };
+
+/** 本次加载失败的库 id（供 UI 提示"部分素材未能加载"）。 */
+export const getFailedLibraryIds = (): string[] => Array.from(failedLibraryIds);
 
 /**
  * 查询某个素材属于哪个库（供 UI 按库过滤显示用）。

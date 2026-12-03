@@ -401,14 +401,23 @@ const ExcalidrawWrapper = () => {
     if (!excalidrawAPI) {
       return;
     }
-    void fetchSharedLibraryItems().then((libraryItems) => {
-      excalidrawAPI.updateLibrary({
-        // replace（非 merge），以服务器文件为唯一真相源
-        libraryItems: libraryItems || [],
-        merge: false,
-        openLibraryMenu: true,
+    void fetchSharedLibraryItems()
+      .then((libraryItems) => {
+        excalidrawAPI.updateLibrary({
+          // replace（非 merge），以服务器文件为唯一真相源
+          libraryItems: libraryItems || [],
+          merge: false,
+          openLibraryMenu: true,
+        });
+      })
+      .catch((error: any) => {
+        // 拉取失败时不要用空列表替换内存数据，否则会把素材"看成"全没了。
+        excalidrawAPI.updateScene({
+          appState: {
+            errorMessage: `素材库加载失败：${error?.message || error}`,
+          },
+        });
       });
-    });
   }, [excalidrawAPI]);
 
   // ---------------------------------------------------------------------------
