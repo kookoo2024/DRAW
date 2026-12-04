@@ -26,6 +26,13 @@ import {
   getLibraryItemElements,
   loadLibraryCatalog,
 } from "../data/libraryCatalog";
+import {
+  clearLibraryRestoreCache,
+  getLibraryRestoreStatus,
+  hasEmptyLibrary,
+  restoreLibraryBackup,
+} from "../data/libraryBackup";
+import { fetchSharedLibraryItems } from "../data/SharedLibraryAdapter";
 
 import "./LibraryGallery.scss";
 
@@ -33,6 +40,7 @@ import type {
   GalleryLibraryCatalog,
   GalleryLibraryItem,
 } from "../data/libraryCatalog";
+import type { LibraryRestoreStatus } from "../data/libraryBackup";
 
 const RECENT_ITEMS_KEY = "excalidraw-library-gallery:recent";
 const FAVORITE_ITEMS_KEY = "excalidraw-library-gallery:favorites";
@@ -332,6 +340,12 @@ export const LibraryGallery = ({
   const [previewItem, setPreviewItem] = useState<GalleryLibraryItem | null>(
     null,
   );
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreStatus, setRestoreStatus] = useState<
+    LibraryRestoreStatus[] | null
+  >(null);
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -378,6 +392,14 @@ export const LibraryGallery = ({
   }, [catalog, favoriteIds]);
 
   const favoriteIdSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+
+  const emptyWithBackup = useMemo(
+    () =>
+      (restoreStatus ?? []).filter(
+        (status) => status.currentItems === 0 && status.backup,
+      ),
+    [restoreStatus],
+  );
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -625,9 +647,125 @@ export const LibraryGallery = ({
     void loadCatalog(true);
   }, [loadCatalog]);
 
+  const loadRestoreStatus = useCallback(
+    async (force: boolean) => {
+      setRestoreLoading(true);
+      try {
+        setRestoreStatus(await getLibraryRestoreStatus(force));
+      } catch (restoreError: any) {
+        showToast(
+          t("library.galleryRestoreFailed", {
+            message: restoreError?.message || restoreError,
+          }),
+        );
+      } finally {
+        setRestoreLoading(false);
+      }
+    },
+    [showToast],
+  );
+
+  const applyRestore = useCallback(
+    async (status: LibraryRestoreStatus) => {
+      const backup = status.backup;
+      if (!backup) {
+        return;
+      }
+      const confirmed = window.confirm(
+        t("library.galleryRestoreConfirm", {
+          name: status.libraryId,
+          time: `${backup.date} ${backup.time}`,
+          count: backup.items,
+        }),
+      );
+      if (!confirmed) {
+        return;
+      }
+
+      setRestoringId(status.libraryId);
+      try {
+        await restoreLibraryBackup(backup);
+        // 恢复后立刻把侧栏素材换成服务器上的最新内容
+        const items = await fetchSharedLibraryItems();
+        excalidrawAPI?.updateLibrary({
+          libraryItems: items || [],
+          merge: false,
+          openLibraryMenu: true,
+        });
+        showToast(
+          t("library.galleryRestoreDone", {
+            name: status.libraryId,
+            count: backup.items,
+          }),
+        );
+      } catch (restoreError: any) {
+        showToast(
+          t("library.galleryRestoreFailed", {
+            message: restoreError?.message || restoreError,
+          }),
+        );
+      } finally {
+        setRestoringId(null);
+        await loadRestoreStatus(true);
+      }
+    },
+    [excalidrawAPI, loadRestoreStatus, showToast],
+  );
+
+  const restoreAllEmpty = useCallback(async () => {
+    const targets = (restoreStatus ?? []).filter(
+      (status) => status.currentItems === 0 && status.backup,
+    );
+    if (!targets.length) {
+      return;
+    }
+    const confirmed = window.confirm(
+      t("library.galleryRestoreAllConfirm", {
+        count: targets.length,
+      }),
+    );
+    if (!confirmed) {
+      return;
+    }
+    setRestoringId("__all__");
+    try {
+      for (const status of targets) {
+        if (status.backup) {
+          await restoreLibraryBackup(status.backup);
+        }
+      }
+      const items = await fetchSharedLibraryItems();
+      excalidrawAPI?.updateLibrary({
+        libraryItems: items || [],
+        merge: false,
+        openLibraryMenu: true,
+      });
+      showToast(t("library.galleryRestoreAllDone", { count: targets.length }));
+    } catch (restoreError: any) {
+      showToast(
+        t("library.galleryRestoreFailed", {
+          message: restoreError?.message || restoreError,
+        }),
+      );
+    } finally {
+      setRestoringId(null);
+      clearLibraryRestoreCache();
+      await loadRestoreStatus(true);
+    }
+  }, [excalidrawAPI, loadRestoreStatus, restoreStatus, showToast]);
+
   const openPreview = useCallback((item: GalleryLibraryItem) => {
     setPreviewItem(item);
   }, []);
+
+  useEffect(() => {
+    // 打开面板时做一次很便宜的检查：只有某个库空了才去扫描备份。
+    void hasEmptyLibrary().then((empty) => {
+      if (empty) {
+        void loadRestoreStatus(false);
+      }
+    });
+  }, [loadRestoreStatus]);
 
   const renderHeading = (title: string, count?: number) => (
     <div className="library-gallery__section-heading">
@@ -841,8 +979,37 @@ export const LibraryGallery = ({
           >
             {t("library.galleryRefresh")}
           </button>
+          <button
+            type="button"
+            className="library-gallery__restore-button"
+            onClick={() => {
+              setRestoreOpen(true);
+              void loadRestoreStatus(true);
+            }}
+          >
+            {t("library.galleryRestore")}
+          </button>
         </div>
       </div>
+
+      {emptyWithBackup.length > 0 && !restoreOpen && (
+        <div className="library-gallery__restore-banner">
+          <span>
+            {t("library.galleryRestoreBanner", {
+              count: emptyWithBackup.length,
+            })}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setRestoreOpen(true);
+              void loadRestoreStatus(true);
+            }}
+          >
+            {t("library.galleryRestoreBannerAction")}
+          </button>
+        </div>
+      )}
 
       <div className="library-gallery__body">
         <aside
@@ -913,6 +1080,94 @@ export const LibraryGallery = ({
             void insertItem(item);
           }}
         />
+      )}
+
+      {restoreOpen && (
+        <div
+          className="library-gallery__restore"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("library.galleryRestoreTitle") as string}
+        >
+          <div className="library-gallery__restore-card">
+            <div className="library-gallery__restore-header">
+              <div>
+                <h3>{t("library.galleryRestoreTitle")}</h3>
+                <p>{t("library.galleryRestoreHint")}</p>
+              </div>
+              <button
+                type="button"
+                className="library-gallery__close"
+                onClick={() => setRestoreOpen(false)}
+                aria-label={t("library.galleryClose") as string}
+              >
+                ×
+              </button>
+            </div>
+
+            {restoreLoading ? (
+              <div className="library-gallery__restore-loading">
+                <span className="library-gallery__spinner" />
+                {t("library.galleryRestoreLoading")}
+              </div>
+            ) : (
+              <div className="library-gallery__restore-list">
+                {(restoreStatus ?? []).map((status) => (
+                  <div
+                    key={status.libraryId}
+                    className="library-gallery__restore-row"
+                  >
+                    <div className="library-gallery__restore-info">
+                      <strong>{status.libraryId}</strong>
+                      <span>
+                        {status.currentItems >= 0
+                          ? t("library.galleryRestoreCurrent", {
+                              count: status.currentItems,
+                            })
+                          : t("library.galleryRestoreUnknown")}
+                      </span>
+                      {status.backup ? (
+                        <span className="is-backup">
+                          {t("library.galleryRestoreAvailable", {
+                            time: `${status.backup.date} ${status.backup.time}`,
+                            count: status.backup.items,
+                          })}
+                        </span>
+                      ) : (
+                        <span className="is-empty">
+                          {t("library.galleryRestoreNone")}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="library-gallery__restore-action"
+                      disabled={!status.backup || restoringId !== null}
+                      onClick={() => void applyRestore(status)}
+                    >
+                      {restoringId === status.libraryId
+                        ? t("library.galleryRestoreRunning")
+                        : t("library.galleryRestoreAction")}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {emptyWithBackup.length > 0 && (
+              <button
+                type="button"
+                className="library-gallery__restore-all"
+                disabled={restoringId !== null}
+                onClick={() => void restoreAllEmpty()}
+              >
+                {restoringId === "__all__"
+                  ? t("library.galleryRestoreRunning")
+                  : t("library.galleryRestoreAll")}
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {toast && <div className="library-gallery__toast">{toast}</div>}
